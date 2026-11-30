@@ -82,6 +82,8 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:hint="password"
+                android:importantForAutofill="no"
+                android:saveEnabled="false"
                 android:textColor="#00FF66"
                 android:textColorHint="#336633"
                 android:inputType="textPassword" />

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12+ backup / device-transfer rules (#4).
+
+  allowBackup is already false in the manifest; these rules are defence in
+  depth so the connection presets (ssh_presets: host/port/user and the last
+  connection — never the password) stay on the device even if backup is
+  ever re-enabled.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="ssh_presets.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="ssh_presets.xml" />
+    </device-transfer>
+</data-extraction-rules>
