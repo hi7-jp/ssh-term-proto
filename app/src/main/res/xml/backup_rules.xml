@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Pre-Android 12 full-backup rules (#4). Same intent as
+  data_extraction_rules.xml: keep the ssh_presets SharedPreferences
+  (host/port/user and last connection — never the password) out of any
+  backup. allowBackup is also false in the manifest.
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="ssh_presets.xml" />
+</full-backup-content>
