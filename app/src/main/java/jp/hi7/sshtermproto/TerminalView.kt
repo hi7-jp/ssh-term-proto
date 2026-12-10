@@ -56,6 +56,9 @@ class TerminalView @JvmOverloads constructor(
         private const val DEFAULT_ROWS = 24
         private const val DEFAULT_TEXT_SP = 13f
         private const val BLINK_MS = 530L
+
+        // C0 controls except TAB and CR, DEL, and C1 controls (0x9b is a one-byte CSI).
+        private val PASTE_CONTROL_CHARS = Regex("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F\\x80-\\x9F]")
     }
 
     val emulator = TerminalEmulator(DEFAULT_COLS, DEFAULT_ROWS)
@@ -65,6 +68,13 @@ class TerminalView @JvmOverloads constructor(
 
     /** Called when the character grid size changes (rotation, IME shown...). */
     var onResize: ((cols: Int, rows: Int, widthPx: Int, heightPx: Int) -> Unit)? = null
+
+    /**
+     * Asked before a multi-line paste is sent while the remote app has not
+     * enabled bracketed paste. Gets the text (with \n line breaks) and the
+     * action that sends it; not calling it cancels the paste. Null = no check.
+     */
+    var confirmMultilinePaste: ((text: String, send: () -> Unit) -> Unit)? = null
 
     /** Called when the one-shot Ctrl modifier is armed / consumed. */
     var onCtrlStateChanged: ((Boolean) -> Unit)? = null
@@ -203,15 +213,24 @@ class TerminalView @JvmOverloads constructor(
         if (clip.itemCount == 0) return
         val text = clip.getItemAt(0).coerceToText(context)?.toString() ?: return
         if (text.isEmpty()) return
-        var body = text.replace("\r\n", "\n").replace('\n', '\r')
-        val bytes = if (emulator.bracketedPaste) {
-            // Strip ESC so pasted text can't smuggle in its own end-of-paste marker.
-            body = body.replace("\u001b", "")
-            "\u001b[200~$body\u001b[201~"
-        } else {
-            body
+        // Newlines become CR (what the Enter key sends). Other control
+        // characters are dropped (#14): ESC in particular would let pasted
+        // text inject key sequences, or its own end-of-paste marker.
+        val body = text.replace("\r\n", "\n").replace('\n', '\r').replace(PASTE_CONTROL_CHARS, "")
+        if (body.isEmpty()) return
+        if (emulator.bracketedPaste) {
+            emit("\u001b[200~$body\u001b[201~".toByteArray(Charsets.UTF_8))
+            return
         }
-        emit(bytes.toByteArray(Charsets.UTF_8))
+        // Without bracketed paste every line break is an Enter: pasting
+        // several lines would run them as commands right away. Ask first.
+        val send = { emit(body.toByteArray(Charsets.UTF_8)) }
+        val confirm = confirmMultilinePaste
+        if (body.contains('\r') && confirm != null) {
+            confirm(body.replace('\r', '\n'), send)
+        } else {
+            send()
+        }
     }
 
     // ------------------------------------------------------------------

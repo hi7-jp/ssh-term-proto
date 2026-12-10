@@ -24,11 +24,22 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import net.schmizz.keepalive.KeepAliveProvider
+import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.direct.Session
-import net.schmizz.sshj.transport.verification.PromiscuousVerifier
+import net.schmizz.sshj.transport.TransportException
+import net.schmizz.sshj.userauth.UserAuthException
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import kotlin.coroutines.resume
 
 class MainActivity : AppCompatActivity() {
 
@@ -36,6 +47,14 @@ class MainActivity : AppCompatActivity() {
         // Keyboard show/hide and rotation fire several layout passes in quick
         // succession; only the last grid size is worth telling the server.
         const val WINDOW_SIZE_DEBOUNCE_MS = 200L
+
+        // Bounds the TCP connect only; key exchange and auth have sshj's own
+        // transport timeout (30 s by default).
+        const val CONNECT_TIMEOUT_MS = 15_000
+        const val KEEPALIVE_INTERVAL_S = 30
+        const val WRITE_QUEUE_CAPACITY = 1024
+        const val PASTE_PREVIEW_LINES = 5
+        const val PASTE_PREVIEW_CHARS = 80
     }
 
     private lateinit var editHost: EditText
@@ -64,19 +83,17 @@ class MainActivity : AppCompatActivity() {
     private var unlocked = false
 
     private val scope = CoroutineScope(Dispatchers.Main)
-    private var readJob: Job? = null
 
-    private var ssh: SSHClient? = null
-    private var session: Session? = null
-    private var shell: Session.Shell? = null
-    private var shellOut: OutputStream? = null
+    // The live connection, or null. Only ever read or replaced on the main
+    // thread (#12). Everything that writes to the SSH channel (keystrokes,
+    // replies from the terminal emulator, window-size changes) goes through
+    // its one queue and is executed by a single coroutine. Launching a
+    // coroutine per keystroke on Dispatchers.IO could reorder bytes across
+    // threads.
+    private var conn: Conn? = null
 
-    // Everything that writes to the SSH channel (keystrokes, replies from the
-    // terminal emulator, window-size changes) goes through this one queue and
-    // is executed by a single coroutine. Launching a coroutine per keystroke on
-    // Dispatchers.IO could reorder bytes across threads.
-    private var ioChannel: Channel<() -> Unit>? = null
-    private var ioJob: Job? = null
+    // The connect attempt in progress, or null. Main thread only.
+    private var attempt: Attempt? = null
 
     private var resizeJob: Job? = null
 
@@ -116,6 +133,7 @@ class MainActivity : AppCompatActivity() {
         terminalView.onResize = { _, _, _, _ -> notifyWindowSize() }
         // Replies the emulator owes the host (cursor position, device attributes).
         terminalView.emulator.responder = { reply -> sendToShell(reply.toByteArray(Charsets.UTF_8)) }
+        terminalView.confirmMultilinePaste = { text, send -> confirmPaste(text, send) }
         buildExtraKeys()
 
         refreshPresetSpinner(selectName = Presets.getLastPresetName(this))
@@ -239,13 +257,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun onSavePresetClicked() {
         val host = editHost.text.toString().trim()
-        val port = editPort.text.toString().toIntOrNull() ?: 22
+        val port = parsePort()
         val user = editUser.text.toString().trim()
         if (host.isEmpty() || user.isEmpty()) {
             appendLog("\n[save preset] host / username is required\n")
             return
         }
-        if (!Presets.isValidPort(port)) {
+        if (port == null) {
             appendLog("\n[save preset] port must be 1-65535\n")
             return
         }
@@ -363,18 +381,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun disconnect() {
-        if (shell == null) return
+        if (conn == null) return
         closeConnection()
         appendLog("\n[disconnected]\n")
     }
 
     /** Queues a write to the SSH channel; ordering is preserved. */
     private fun sendToShell(bytes: ByteArray) {
-        val out = shellOut ?: return
-        ioChannel?.trySend({
-            out.write(bytes)
-            out.flush()
-        })
+        val c = conn ?: return
+        val result = c.writes.trySend(IoOp.Write(bytes))
+        // Bounded queue (#15): a stalled connection must not swallow input
+        // into unbounded memory. Drop it and say so instead.
+        if (result.isFailure && !result.isClosed) {
+            appendLog("\n[send queue full: input dropped]\n")
+        }
     }
 
     /**
@@ -388,40 +408,86 @@ class MainActivity : AppCompatActivity() {
         resizeJob?.cancel()
         resizeJob = scope.launch {
             delay(WINDOW_SIZE_DEBOUNCE_MS)
-            val sh = shell ?: return@launch
-            val cols = terminalView.cols
-            val rows = terminalView.rows
-            val wPx = terminalView.width
-            val hPx = terminalView.height
-            ioChannel?.trySend({
-                sh.changeWindowDimensions(cols, rows, wPx, hPx)
-            })
+            val c = conn ?: return@launch
+            c.writes.trySend(
+                IoOp.Resize(terminalView.cols, terminalView.rows, terminalView.width, terminalView.height)
+            )
         }
     }
 
-    private fun startIoWriter() {
-        val ch = Channel<() -> Unit>(Channel.UNLIMITED)
-        ioChannel = ch
-        ioJob = scope.launch(Dispatchers.IO) {
+    /**
+     * Single writer per connection. Writes queued back to back are merged
+     * into one write + flush (#15), and any write error ends the connection
+     * instead of leaving a session that silently stopped sending.
+     */
+    private fun startIoWriter(c: Conn) {
+        c.writerJob = scope.launch(Dispatchers.IO) {
+            val pending = ByteArrayOutputStream()
+            fun flushPending() {
+                if (pending.size() == 0) return
+                c.out.write(pending.toByteArray())
+                c.out.flush()
+                pending.reset()
+            }
             try {
-                for (op in ch) {
-                    op()
+                for (first in c.writes) {
+                    var op: IoOp? = first
+                    while (op != null) {
+                        when (op) {
+                            is IoOp.Write -> pending.write(op.bytes, 0, op.bytes.size)
+                            is IoOp.Resize -> {
+                                flushPending()
+                                c.shell.changeWindowDimensions(op.cols, op.rows, op.widthPx, op.heightPx)
+                            }
+                        }
+                        op = c.writes.tryReceive().getOrNull()
+                    }
+                    flushPending()
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { appendLog("\n[send error] ${e.message}\n") }
+                withContext(Dispatchers.Main) {
+                    if (conn === c) {
+                        appendLog("\n[send error: ${describeError(e)}]\n")
+                        closeConnection()
+                    }
+                }
             }
         }
     }
 
+    /** Multi-line paste without bracketed paste would run each line (#14). */
+    private fun confirmPaste(text: String, send: () -> Unit) {
+        val lines = text.trimEnd('\n').split('\n')
+        val preview = lines.take(PASTE_PREVIEW_LINES).joinToString("\n") { it.take(PASTE_PREVIEW_CHARS) } +
+            if (lines.size > PASTE_PREVIEW_LINES) "\n…" else ""
+        AlertDialog.Builder(this)
+            .setTitle("複数行の貼り付け")
+            .setMessage(
+                "${lines.size}行を貼り付けます。改行ごとにEnterとして送られるため、" +
+                    "各行がそのままコマンドとして実行される場合があります。\n\n$preview"
+            )
+            .setPositiveButton("貼り付ける") { _, _ -> send() }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun setConnecting(connecting: Boolean) {
+        btnConnect.text = if (connecting) "Cancel" else "Connect"
+    }
+
     private fun onConnectClicked() {
-        if (shell != null) {
+        if (attempt != null) {
+            cancelConnect()
+            return
+        }
+        if (conn != null) {
             appendLog("\n[already connected]\n")
             return
         }
         val host = editHost.text.toString().trim()
-        val port = editPort.text.toString().toIntOrNull() ?: 22
+        val port = parsePort()
         val user = editUser.text.toString().trim()
         val pass = editPassword.text.toString()
 
@@ -429,42 +495,34 @@ class MainActivity : AppCompatActivity() {
             appendLog("\n[host / username is required]\n")
             return
         }
-        if (!Presets.isValidPort(port)) {
-            appendLog("\n[port must be 1-65535]\n")
+        if (port == null) {
+            appendLog("\n[port must be a number from 1 to 65535]\n")
             return
         }
 
-        btnConnect.isEnabled = false
+        val a = Attempt()
+        attempt = a
+        setConnecting(true)
         appendLog("\nConnecting to $user@$host:$port ...\n")
 
         // Size of the character grid right now; used to allocate the PTY so the
         // remote app starts with the real dimensions. (The connect form is still
         // visible at this point, so it is corrected right after via
         // notifyWindowSize() once the form is hidden and the view re-laid out.)
-        val ptyCols = terminalView.cols
-        val ptyRows = terminalView.rows
-        val ptyWidthPx = terminalView.width
-        val ptyHeightPx = terminalView.height
+        val pty = IoOp.Resize(terminalView.cols, terminalView.rows, terminalView.width, terminalView.height)
 
-        scope.launch {
+        a.job = scope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    val client = SSHClient()
-                    client.addHostKeyVerifier(PromiscuousVerifier())
-                    client.connect(host, port)
-                    client.authPassword(user, pass)
-                    ssh = client
-
-                    val sess = client.startSession()
-                    // xterm-256color so TUIs (Claude Code, Codex, vim, htop ...)
-                    // enable colour and cursor-addressing features.
-                    sess.allocatePTY("xterm-256color", ptyCols, ptyRows, ptyWidthPx, ptyHeightPx, emptyMap())
-                    session = sess
-
-                    val sh = sess.startShell()
-                    shell = sh
-                    shellOut = sh.outputStream
+                val opened = connectTrusted(a, host, port, user, pass, pty) ?: return@launch
+                if (attempt !== a) {
+                    // Cancelled while the blocking connect was finishing.
+                    closeQuietly(opened.client)
+                    return@launch
                 }
+                a.client = null // adopted by the connection below
+
+                val c = Conn(opened.client, opened.session, opened.shell)
+                conn = c
                 // Remember host/port/user (never the password) only once the
                 // connection actually succeeded — a failed attempt shouldn't
                 // overwrite a good "last connection".
@@ -474,8 +532,8 @@ class MainActivity : AppCompatActivity() {
                 // The previous session's scrollback goes too.
                 terminalView.reset(clearScrollback = true)
                 appendLog("[connected]\n")
-                startIoWriter()
-                startReadingOutput()
+                startIoWriter(c)
+                startReadingOutput(c)
 
                 // Give the terminal the whole screen while a session is active.
                 connectBar.visibility = android.view.View.GONE
@@ -484,26 +542,166 @@ class MainActivity : AppCompatActivity() {
                 terminalView.requestFocus()
                 terminalView.post { terminalView.showKeyboard() }
             } catch (e: CancellationException) {
-                // Activity destroyed mid-connect. The blocking IO block may
-                // still have stored a live client, so release it, then let the
-                // cancellation propagate (no UI logging).
-                closeConnection()
                 throw e
             } catch (e: Exception) {
-                appendLog("\n[connect failed] ${e.message}\n")
-                closeConnection()
+                if (attempt === a) appendLog("\n[connect failed: ${describeError(e)}]\n")
             } finally {
-                btnConnect.isEnabled = true
+                // Whatever did not get adopted by a Conn is released here,
+                // including a client created after the activity was destroyed.
+                a.client?.let { closeQuietly(it) }
+                a.client = null
+                if (attempt === a) {
+                    attempt = null
+                    setConnecting(false)
+                }
             }
         }
     }
 
-    private fun startReadingOutput() {
-        readJob = scope.launch(Dispatchers.IO) {
+    /**
+     * Connects with host key checking (#3). An unknown host key is shown to
+     * the user; once trusted it is stored and the connection is opened again.
+     * A changed key blocks the connection. Returns null when the user declined
+     * or the key was refused (already reported).
+     */
+    private suspend fun connectTrusted(
+        a: Attempt,
+        host: String,
+        port: Int,
+        user: String,
+        pass: String,
+        pty: IoOp.Resize,
+    ): Opened? {
+        for (round in 0..1) {
+            val verifier = TofuHostKeyVerifier(applicationContext)
             try {
-                val sh = shell ?: return@launch
+                return withContext(Dispatchers.IO) { openSession(a, verifier, host, port, user, pass, pty) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                when (val r = verifier.rejection) {
+                    null -> throw e
+                    is TofuHostKeyVerifier.Rejection.Unknown -> {
+                        if (round > 0 || attempt !== a || !confirmNewHostKey(r)) {
+                            if (attempt === a) appendLog("\n[connect cancelled: host key not trusted]\n")
+                            return null
+                        }
+                        KnownHosts.save(applicationContext, r.host, r.port, r.presented)
+                    }
+                    is TofuHostKeyVerifier.Rejection.Changed -> {
+                        if (attempt === a) showHostKeyChanged(r)
+                        return null
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Blocking connect + auth + shell. Runs on Dispatchers.IO. The client is
+     * published on [a] before anything blocks so [cancelConnect] can close the
+     * socket and make the blocking calls return (#16).
+     */
+    private fun openSession(
+        a: Attempt,
+        verifier: TofuHostKeyVerifier,
+        host: String,
+        port: Int,
+        user: String,
+        pass: String,
+        pty: IoOp.Resize,
+    ): Opened {
+        val config = DefaultConfig()
+        // keepalive@openssh.com requests; the connection is dropped after a few
+        // unanswered ones instead of hanging silently behind a NAT (#16).
+        config.keepAliveProvider = KeepAliveProvider.KEEP_ALIVE
+        val client = SSHClient(config)
+        client.connectTimeout = CONNECT_TIMEOUT_MS
+        client.connection.keepAlive.keepAliveInterval = KEEPALIVE_INTERVAL_S
+        client.addHostKeyVerifier(verifier)
+        a.client = client
+        if (a.cancelled) {
+            closeQuietly(client)
+            throw CancellationException("connect cancelled")
+        }
+        try {
+            client.connect(host, port)
+            client.authPassword(user, pass)
+            val sess = client.startSession()
+            // xterm-256color so TUIs (Claude Code, Codex, vim, htop ...)
+            // enable colour and cursor-addressing features.
+            sess.allocatePTY("xterm-256color", pty.cols, pty.rows, pty.widthPx, pty.heightPx, emptyMap())
+            val sh = sess.startShell()
+            return Opened(client, sess, sh)
+        } catch (e: Exception) {
+            closeQuietly(client)
+            throw e
+        }
+    }
+
+    private fun cancelConnect() {
+        val a = attempt ?: return
+        attempt = null
+        a.cancelled = true
+        a.client?.let { closeQuietly(it) }
+        a.job?.cancel()
+        setConnecting(false)
+        appendLog("\n[connect cancelled]\n")
+    }
+
+    /** Asks the user to trust a host key seen for the first time. */
+    private suspend fun confirmNewHostKey(r: TofuHostKeyVerifier.Rejection.Unknown): Boolean =
+        suspendCancellableCoroutine { cont ->
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("ホスト鍵の確認")
+                .setMessage(
+                    "${r.host}:${r.port} に初めて接続します。\n\n" +
+                        "鍵の種類: ${r.presented.type}\n" +
+                        "フィンガープリント:\n${r.presented.fingerprint}\n\n" +
+                        "サーバー側で確認した値と一致する場合だけ信頼してください。"
+                )
+                .setPositiveButton("信頼して接続") { _, _ -> if (cont.isActive) cont.resume(true) }
+                .setNegativeButton("キャンセル") { _, _ -> if (cont.isActive) cont.resume(false) }
+                .setOnCancelListener { if (cont.isActive) cont.resume(false) }
+                .show()
+            cont.invokeOnCancellation { dialog.dismiss() }
+        }
+
+    /** The stored key no longer matches: block and warn (#3). */
+    private fun showHostKeyChanged(r: TofuHostKeyVerifier.Rejection.Changed) {
+        appendLog("\n[WARNING: host key for ${r.host}:${r.port} has changed — connection refused]\n")
+        AlertDialog.Builder(this)
+            .setTitle("警告: ホスト鍵が変わっています")
+            .setMessage(
+                "${r.host}:${r.port} が提示した鍵は、以前に信頼した鍵と一致しません。" +
+                    "通信を盗聴・改ざんされている（中間者攻撃）おそれがあるため、接続を中止しました。\n\n" +
+                    "保存済み: ${r.known.type}\n${r.known.fingerprint}\n\n" +
+                    "今回: ${r.presented.type}\n${r.presented.fingerprint}\n\n" +
+                    "サーバーの鍵を作り直したことが確かな場合だけ、保存済みの鍵を削除してください。" +
+                    "次の接続で新しい鍵を確認できます。"
+            )
+            .setPositiveButton("閉じる", null)
+            .setNegativeButton("保存済みの鍵を削除") { _, _ ->
+                AlertDialog.Builder(this)
+                    .setTitle("保存済みの鍵を削除")
+                    .setMessage("${r.host}:${r.port} の保存済みホスト鍵を削除しますか?")
+                    .setPositiveButton("削除") { _, _ ->
+                        KnownHosts.remove(applicationContext, r.host, r.port)
+                        appendLog("\n[stored host key removed for ${r.host}:${r.port}]\n")
+                    }
+                    .setNegativeButton("キャンセル", null)
+                    .show()
+            }
+            .show()
+    }
+
+    private fun startReadingOutput(c: Conn) {
+        c.readJob = scope.launch(Dispatchers.IO) {
+            var error: Exception? = null
+            try {
                 // InputStreamReader keeps partial UTF-8 sequences across reads.
-                val reader = InputStreamReader(sh.inputStream, Charsets.UTF_8)
+                val reader = InputStreamReader(c.shell.inputStream, Charsets.UTF_8)
                 val buf = CharArray(4096)
                 while (true) {
                     val n = reader.read(buf)
@@ -511,48 +709,41 @@ class MainActivity : AppCompatActivity() {
                     val chunk = String(buf, 0, n)
                     // Raw remote output goes straight into the emulator (no
                     // CRLF conversion: the PTY already sends \r\n).
-                    withContext(Dispatchers.Main) { terminalView.feed(chunk) }
+                    withContext(Dispatchers.Main) { if (conn === c) terminalView.feed(chunk) }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { appendLog("\n[read error] ${e.message}\n") }
+                error = e
             }
+            val err = error
             withContext(Dispatchers.Main) {
-                appendLog("\n[connection closed]\n")
-                closeConnection()
+                // Only the connection that is still current may touch the UI
+                // (#12): after a reconnect, the old reader returning late must
+                // not close the new session.
+                if (conn === c) {
+                    if (err != null) appendLog("\n[read error: ${describeError(err)}]\n")
+                    appendLog("\n[connection closed]\n")
+                    closeConnection()
+                }
             }
         }
     }
 
     private fun closeConnection() {
-        readJob?.cancel()
-        readJob = null
         resizeJob?.cancel()
         resizeJob = null
-        ioChannel?.close()
-        ioChannel = null
-        ioJob?.cancel()
-        ioJob = null
 
-        // Hand the live objects to a background closer and clear the fields
-        // right away. Closing writes to the socket, which throws
-        // NetworkOnMainThreadException on the main thread. A scope of its own
-        // is used so the close still runs after `scope` is cancelled in
-        // onDestroy, and a reconnect can't be confused with the old objects.
-        val oldShell = shell
-        val oldSession = session
-        val oldSsh = ssh
-        shell = null
-        shellOut = null
-        session = null
-        ssh = null
-        if (oldShell != null || oldSession != null || oldSsh != null) {
-            CoroutineScope(Dispatchers.IO).launch {
-                try { oldShell?.close() } catch (_: Exception) {}
-                try { oldSession?.close() } catch (_: Exception) {}
-                try { oldSsh?.disconnect() } catch (_: Exception) {}
-            }
+        // Detach the connection first so nothing queues onto it any more,
+        // then close it in the background: closing writes to the socket,
+        // which throws NetworkOnMainThreadException on the main thread.
+        val c = conn
+        conn = null
+        if (c != null) {
+            c.readJob?.cancel()
+            c.writes.close()
+            c.writerJob?.cancel()
+            closeQuietly(c.client, c.session, c.shell)
         }
 
         // Bring the connect form back so the user can reconnect.
@@ -560,10 +751,79 @@ class MainActivity : AppCompatActivity() {
         extraKeys.visibility = android.view.View.GONE
     }
 
+    /**
+     * Closes on a scope of its own, so it still runs after `scope` is
+     * cancelled in onDestroy.
+     */
+    private fun closeQuietly(client: SSHClient, session: Session? = null, shell: Session.Shell? = null) {
+        CoroutineScope(Dispatchers.IO).launch {
+            try { shell?.close() } catch (_: Exception) {}
+            try { session?.close() } catch (_: Exception) {}
+            try { client.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * A short, generic reason for the terminal (#8). Exception messages can
+     * carry host names, user names or server banners, so they are not shown.
+     */
+    private fun describeError(e: Throwable): String = when (e) {
+        is UserAuthException -> "authentication failed"
+        is UnknownHostException -> "host not found"
+        is SocketTimeoutException -> "timed out"
+        is ConnectException, is NoRouteToHostException -> "could not reach the server"
+        is TransportException -> "SSH transport error"
+        is IOException -> "I/O error"
+        else -> "error"
+    } + " (" + e.javaClass.simpleName + ")"
+
+    /** Port field -> 1..65535, or null if it is not exactly that (#17). */
+    private fun parsePort(): Int? {
+        val port = editPort.text.toString().trim().toIntOrNull() ?: return null
+        return if (Presets.isValidPort(port)) port else null
+    }
+
     override fun onDestroy() {
         // Cancel first so no coroutine touches the views while we tear down.
+        attempt?.let { a ->
+            a.cancelled = true
+            a.client?.let { closeQuietly(it) }
+        }
+        attempt = null
         scope.cancel()
         closeConnection()
         super.onDestroy()
+    }
+
+    /** Something to do on a connection's single writer (#15). */
+    private sealed class IoOp {
+        class Write(val bytes: ByteArray) : IoOp()
+        class Resize(val cols: Int, val rows: Int, val widthPx: Int, val heightPx: Int) : IoOp()
+    }
+
+    /** Result of a successful connect + auth + shell. */
+    private class Opened(val client: SSHClient, val session: Session, val shell: Session.Shell)
+
+    /**
+     * One connect attempt. Only the main thread replaces [MainActivity.attempt];
+     * [client] and [cancelled] are also touched by the IO thread doing the
+     * blocking connect.
+     */
+    private class Attempt {
+        var job: Job? = null
+        @Volatile var client: SSHClient? = null
+        @Volatile var cancelled = false
+    }
+
+    /**
+     * One live SSH connection and everything that belongs to it (#12). Readers
+     * and writers compare against the activity's current Conn before touching the
+     * UI, so a late callback from an old connection can't affect a new one.
+     */
+    private class Conn(val client: SSHClient, val session: Session, val shell: Session.Shell) {
+        val out: OutputStream = shell.outputStream
+        val writes = Channel<IoOp>(WRITE_QUEUE_CAPACITY)
+        var writerJob: Job? = null
+        var readJob: Job? = null
     }
 }
