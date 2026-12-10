@@ -490,6 +490,11 @@ class MainActivity : AppCompatActivity() {
         val port = parsePort()
         val user = editUser.text.toString().trim()
         val pass = editPassword.text.toString()
+        // Clear the field as soon as the password has been read into a local
+        // (#5): it must not linger in the view — where instance-state saving
+        // or a later screen capture could pick it up — after any attempt,
+        // whether validation, connection or auth then succeeds or fails.
+        editPassword.text.clear()
 
         if (host.isEmpty() || user.isEmpty()) {
             appendLog("\n[host / username is required]\n")
