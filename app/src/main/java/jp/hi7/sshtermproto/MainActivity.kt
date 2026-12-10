@@ -26,9 +26,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.direct.Session
-import net.schmizz.sshj.transport.verification.PromiscuousVerifier
+import net.schmizz.sshj.userauth.UserAuthException
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 class MainActivity : AppCompatActivity() {
 
@@ -239,14 +243,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun onSavePresetClicked() {
         val host = editHost.text.toString().trim()
-        val port = editPort.text.toString().toIntOrNull() ?: 22
+        val port = parsePort(editPort.text.toString())
         val user = editUser.text.toString().trim()
         if (host.isEmpty() || user.isEmpty()) {
             appendLog("\n[save preset] host / username is required\n")
             return
         }
-        if (!Presets.isValidPort(port)) {
-            appendLog("\n[save preset] port must be 1-65535\n")
+        if (port == null) {
+            appendLog("\n[save preset] port must be a number 1-65535\n")
             return
         }
 
@@ -410,7 +414,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { appendLog("\n[send error] ${e.message}\n") }
+                withContext(Dispatchers.Main) { appendLog("\n[send error] ${e.javaClass.simpleName}\n") }
             }
         }
     }
@@ -421,7 +425,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val host = editHost.text.toString().trim()
-        val port = editPort.text.toString().toIntOrNull() ?: 22
+        val port = parsePort(editPort.text.toString())
         val user = editUser.text.toString().trim()
         val pass = editPassword.text.toString()
         // Clear the field as soon as the password has been read into a local
@@ -434,11 +438,26 @@ class MainActivity : AppCompatActivity() {
             appendLog("\n[host / username is required]\n")
             return
         }
-        if (!Presets.isValidPort(port)) {
-            appendLog("\n[port must be 1-65535]\n")
+        // #17: a mistyped port must not silently turn into 22 and send the password elsewhere.
+        if (port == null) {
+            appendLog("\n[port must be a number 1-65535]\n")
             return
         }
+        connect(host, port, user, pass)
+    }
 
+    /**
+     * The port field: empty means the SSH default 22; anything else must be a plain number in
+     * 1..65535, or null is returned and nothing is connected or saved (#17).
+     */
+    private fun parsePort(text: String): Int? {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return 22
+        if (!trimmed.all { it in '0'..'9' }) return null
+        return trimmed.toIntOrNull()?.takeIf { Presets.isValidPort(it) }
+    }
+
+    private fun connect(host: String, port: Int, user: String, pass: String) {
         btnConnect.isEnabled = false
         appendLog("\nConnecting to $user@$host:$port ...\n")
 
@@ -451,14 +470,19 @@ class MainActivity : AppCompatActivity() {
         val ptyWidthPx = terminalView.width
         val ptyHeightPx = terminalView.height
 
+        // #3: the server's host key is checked against the one the user accepted before.
+        val verifier = TofuHostKeyVerifier(KnownHosts.get(this, host, port))
+
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     val client = SSHClient()
-                    client.addHostKeyVerifier(PromiscuousVerifier())
+                    // Held from the start so closeConnection() also drops a
+                    // client whose key check or authentication failed.
+                    ssh = client
+                    client.addHostKeyVerifier(verifier)
                     client.connect(host, port)
                     client.authPassword(user, pass)
-                    ssh = client
 
                     val sess = client.startSession()
                     // xterm-256color so TUIs (Claude Code, Codex, vim, htop ...)
@@ -495,12 +519,68 @@ class MainActivity : AppCompatActivity() {
                 closeConnection()
                 throw e
             } catch (e: Exception) {
-                appendLog("\n[connect failed] ${e.message}\n")
                 closeConnection()
+                when (val refusal = verifier.refusal) {
+                    is HostKeyRefusal.Unknown -> confirmNewHostKey(host, port, user, pass, refusal)
+                    is HostKeyRefusal.Changed -> warnChangedHostKey(host, port, refusal)
+                    null -> appendLog("\n[connect failed] ${describeConnectError(e)}\n")
+                }
             } finally {
                 btnConnect.isEnabled = true
             }
         }
+    }
+
+    /** First connection to host:port (#3): show the fingerprint and connect again only on OK. */
+    private fun confirmNewHostKey(host: String, port: Int, user: String, pass: String, refusal: HostKeyRefusal.Unknown) {
+        appendLog("\n[host key not yet trusted]\n")
+        AlertDialog.Builder(this)
+            .setTitle("初めて接続するサーバーです")
+            .setMessage(
+                "$host:$port のホスト鍵\n\n${refusal.presented.type}\n${refusal.presented.fingerprint}\n\n" +
+                    "サーバー側で `ssh-keygen -lf` の表示と一致することを確認してから接続してください。"
+            )
+            .setPositiveButton("信頼して接続") { _, _ ->
+                KnownHosts.put(this, host, port, refusal.presented)
+                connect(host, port, user, pass)
+            }
+            .setNegativeButton("キャンセル") { _, _ -> appendLog("[connection cancelled]\n") }
+            .setCancelable(false)
+            .show()
+    }
+
+    /**
+     * The server shows another key than the trusted one (#3). The connection stays blocked; the
+     * user can only forget the stored key on purpose and confirm the new one on the next connect.
+     */
+    private fun warnChangedHostKey(host: String, port: Int, refusal: HostKeyRefusal.Changed) {
+        appendLog("\n[HOST KEY CHANGED - connection blocked]\n")
+        AlertDialog.Builder(this)
+            .setTitle("ホスト鍵が変わっています")
+            .setMessage(
+                "$host:$port の鍵が、以前に信頼したものと違います。通信を盗み見られている（中間者攻撃）可能性があるため、接続を止めました。\n\n" +
+                    "以前: ${refusal.known.type}\n${refusal.known.fingerprint}\n\n" +
+                    "今回: ${refusal.presented.type}\n${refusal.presented.fingerprint}\n\n" +
+                    "サーバーの鍵を作り直したと確実に分かっている場合だけ、保存済みの鍵を削除してください。"
+            )
+            .setPositiveButton("接続しない", null)
+            .setNegativeButton("保存済みの鍵を削除") { _, _ ->
+                KnownHosts.remove(this, host, port)
+                appendLog("[stored host key removed; the next connect asks again]\n")
+            }
+            .show()
+    }
+
+    /**
+     * A message for the terminal that says what went wrong without echoing exception text, which
+     * can carry host names, user names and key details (#8).
+     */
+    private fun describeConnectError(e: Exception): String = when (e) {
+        is UserAuthException -> "authentication failed"
+        is UnknownHostException -> "host not found"
+        is SocketTimeoutException -> "timed out"
+        is ConnectException, is NoRouteToHostException -> "could not reach the server"
+        else -> "connection error (${e.javaClass.simpleName})"
     }
 
     private fun startReadingOutput() {
@@ -521,7 +601,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { appendLog("\n[read error] ${e.message}\n") }
+                withContext(Dispatchers.Main) { appendLog("\n[read error] ${e.javaClass.simpleName}\n") }
             }
             withContext(Dispatchers.Main) {
                 appendLog("\n[connection closed]\n")
