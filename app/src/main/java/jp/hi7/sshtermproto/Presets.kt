@@ -34,7 +34,9 @@ object Presets {
             out
         } catch (e: Exception) {
             // Corrupted/foreign data must never brick the app at startup.
-            Log.w(TAG, "corrupt preset list, resetting", e)
+            // Only the exception type: its message can quote the stored
+            // host/user (#8).
+            Log.w(TAG, "corrupt preset list, resetting (${e.javaClass.simpleName})")
             emptyList()
         }
     }
