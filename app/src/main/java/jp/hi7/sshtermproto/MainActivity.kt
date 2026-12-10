@@ -26,6 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import net.schmizz.keepalive.KeepAliveProvider
+import net.schmizz.keepalive.KeepAliveRunner
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.direct.Session
@@ -52,6 +53,8 @@ class MainActivity : AppCompatActivity() {
         // transport timeout (30 s by default).
         const val CONNECT_TIMEOUT_MS = 15_000
         const val KEEPALIVE_INTERVAL_S = 30
+        // Unanswered keepalives before the connection is dropped: about 2 min.
+        const val KEEPALIVE_MAX_MISSED = 4
         const val WRITE_QUEUE_CAPACITY = 1024
         const val PASTE_PREVIEW_LINES = 5
         const val PASTE_PREVIEW_CHARS = 80
@@ -624,6 +627,7 @@ class MainActivity : AppCompatActivity() {
         val client = SSHClient(config)
         client.connectTimeout = CONNECT_TIMEOUT_MS
         client.connection.keepAlive.keepAliveInterval = KEEPALIVE_INTERVAL_S
+        (client.connection.keepAlive as? KeepAliveRunner)?.maxAliveCount = KEEPALIVE_MAX_MISSED
         client.addHostKeyVerifier(verifier)
         a.client = client
         if (a.cancelled) {
@@ -632,6 +636,9 @@ class MainActivity : AppCompatActivity() {
         }
         try {
             client.connect(host, port)
+            // Cancelled while the host key was being checked: don't send the
+            // password at all.
+            if (a.cancelled) throw CancellationException("connect cancelled")
             client.authPassword(user, pass)
             val sess = client.startSession()
             // xterm-256color so TUIs (Claude Code, Codex, vim, htop ...)
@@ -782,10 +789,16 @@ class MainActivity : AppCompatActivity() {
         else -> "error"
     } + " (" + e.javaClass.simpleName + ")"
 
-    /** Port field -> 1..65535, or null if it is not exactly that (#17). */
+    /**
+     * Port field (#17): empty means the SSH default 22; anything else must be
+     * plain digits in 1..65535, or null is returned and nothing is connected
+     * or saved.
+     */
     private fun parsePort(): Int? {
-        val port = editPort.text.toString().trim().toIntOrNull() ?: return null
-        return if (Presets.isValidPort(port)) port else null
+        val text = editPort.text.toString().trim()
+        if (text.isEmpty()) return 22
+        if (!text.all { it in '0'..'9' }) return null
+        return text.toIntOrNull()?.takeIf { Presets.isValidPort(it) }
     }
 
     override fun onDestroy() {

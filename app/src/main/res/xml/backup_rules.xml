@@ -7,4 +7,5 @@
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="ssh_presets.xml" />
+    <exclude domain="sharedpref" path="known_hosts.xml" />
 </full-backup-content>

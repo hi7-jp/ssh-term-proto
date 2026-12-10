@@ -107,7 +107,15 @@ class TofuHostKeyVerifier(private val ctx: Context) : HostKeyVerifier {
         }
     }
 
-    // No algorithm preference: keep sshj's default proposal order, so a server
-    // keeps presenting the same key type from one connection to the next.
-    override fun findExistingAlgorithms(hostname: String, port: Int): List<String> = emptyList()
+    // Ask the server for the key type we already trust, so a server with several
+    // host keys doesn't look "changed" just because it offered another algorithm
+    // first. An RSA key is signed with rsa-sha2-* by current servers (ssh-rsa/SHA-1
+    // is usually disabled), so those names come first, as sshj's own
+    // OpenSSHKnownHosts does. Unknown host: sshj's default order.
+    override fun findExistingAlgorithms(hostname: String, port: Int): List<String> =
+        when (val type = KnownHosts.lookup(ctx, hostname, port)?.type) {
+            null -> emptyList()
+            "ssh-rsa" -> listOf("rsa-sha2-512", "rsa-sha2-256", "ssh-rsa")
+            else -> listOf(type)
+        }
 }
