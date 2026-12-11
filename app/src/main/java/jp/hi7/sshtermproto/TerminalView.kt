@@ -17,6 +17,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import jp.hi7.sshtermproto.terminal.CharWidth
+import jp.hi7.sshtermproto.terminal.PasteText
 import jp.hi7.sshtermproto.terminal.TerminalAttr
 import jp.hi7.sshtermproto.terminal.TerminalColors
 import jp.hi7.sshtermproto.terminal.TerminalEmulator
@@ -56,9 +57,6 @@ class TerminalView @JvmOverloads constructor(
         private const val DEFAULT_ROWS = 24
         private const val DEFAULT_TEXT_SP = 13f
         private const val BLINK_MS = 530L
-
-        // C0 controls except TAB and CR, DEL, and C1 controls (0x9b is a one-byte CSI).
-        private val PASTE_CONTROL_CHARS = Regex("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F\\x80-\\x9F]")
     }
 
     val emulator = TerminalEmulator(DEFAULT_COLS, DEFAULT_ROWS)
@@ -213,13 +211,10 @@ class TerminalView @JvmOverloads constructor(
         if (clip.itemCount == 0) return
         val text = clip.getItemAt(0).coerceToText(context)?.toString() ?: return
         if (text.isEmpty()) return
-        // Newlines become CR (what the Enter key sends). Other control
-        // characters are dropped (#14): ESC in particular would let pasted
-        // text inject key sequences, or its own end-of-paste marker.
-        val body = text.replace("\r\n", "\n").replace('\n', '\r').replace(PASTE_CONTROL_CHARS, "")
+        val body = PasteText.sanitize(text)
         if (body.isEmpty()) return
         if (emulator.bracketedPaste) {
-            emit("\u001b[200~$body\u001b[201~".toByteArray(Charsets.UTF_8))
+            emit(PasteText.bracketed(body).toByteArray(Charsets.UTF_8))
             return
         }
         // Without bracketed paste every line break is an Enter: pasting
