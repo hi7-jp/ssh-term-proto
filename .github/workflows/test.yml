@@ -12,10 +12,10 @@ permissions:
   contents: read
 
 concurrency:
-  # One run per PR (or per branch for pushes); a newer push cancels the
-  # older run that is still going.
+  # One run per PR (or per branch for pushes). On a PR a newer push cancels
+  # the older run; runs on master always finish, so master keeps a record.
   group: test-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unit-test:
