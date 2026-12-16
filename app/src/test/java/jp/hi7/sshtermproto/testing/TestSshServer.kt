@@ -73,6 +73,9 @@ class TestSshServer private constructor(
      * only this server's [hostKey]. Not yet authenticated.
      */
     fun newClient(): SSHClient = SSHClient().apply {
+        // Fail fast instead of hanging the test run if the server is stuck.
+        connectTimeout = CLIENT_TIMEOUT_MS
+        transport.timeoutMs = CLIENT_TIMEOUT_MS
         addHostKeyVerifier(acceptOnly(hostKey.public))
         connect(host, port)
     }
@@ -126,6 +129,8 @@ class TestSshServer private constructor(
     }
 
     companion object {
+        private const val CLIENT_TIMEOUT_MS = 10_000
+
         /** A fresh ECDSA P-256 host key. */
         fun generateHostKey(): KeyPair =
             KeyPairGenerator.getInstance("EC").run {
