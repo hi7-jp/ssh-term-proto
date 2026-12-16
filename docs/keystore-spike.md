@@ -154,6 +154,8 @@ SecurityUtils.setSecurityProvider(null)       // sshj にプロバイダを名�
 ## 6. 未確認・残った疑問
 
 1. OpenSSH への実ログイン（§3）。PR3 または PR6 の作業で、Pi に検証用の鍵を足す許可をもらって確かめる。
+   - 2026-12-16 追記（PR3）: ログインの手前までは確かめた。PR3 の設定で、Pi（OpenSSH 10.0p2）へ API 24・37 のエミュレータから、ホスト鍵 4 種類（`ssh-ed25519`・`ecdsa-sha2-nistp256`・`rsa-sha2-512`・`rsa-sha2-256`）× 鍵交換 5 種類（`curve25519-sha256`・同 `@libssh.org`・`ecdh-sha2-nistp256/384/521`）のすべてで、鍵交換とアプリの TOFU（未知 → 拒否、保存 → 受け入れ、別の鍵 → 変更として拒否）が通った。何も絞らない既定の交渉も通り、ホスト鍵は `ssh-ed25519` が選ばれた。計装テスト `CryptoProvidersDeviceTest` で再現できる。Keystore の鍵での公開鍵ログインは、PR6 で確かめる（`authorized_keys` は変えていない）。
+   - 注意: OpenSSH 9.8 以降は、ログインを試さずに切る接続が続くと、その送り元を一時的に拒む（`PerSourcePenalties` の `noauth`）。テストは接続ごとに 2 秒待つ。
 2. StrongBox・TEE（実機）での動き。実機で、Android 13 未満と 14 以上を 1 台ずつ（計画書の方針どおり）。特に StrongBox の P-256 の署名速度と、認証つきの鍵の動き。
 3. API 24 での「認証つきの鍵でのログイン」（API 24 では署名の段階までは確認した。ログインは API 26・37 で確認）。
 4. API 24・26 での指紋の登録し直し（`KeyInfo` では無効にならない設定であることだけ確認した）。
