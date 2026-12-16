@@ -5,7 +5,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
-/** Pins the bytes each key sends (v2.1.0 behaviour) before the input rework. */
+/**
+ * Pins the bytes each key sends (v2.1.0 behaviour) before the input rework.
+ *
+ * Plain JVM test: this works only because `KeyEvent.KEYCODE_*` are
+ * compile-time constants inlined into [KeyMapper] and here. If KeyMapper ever
+ * calls a real `KeyEvent` method, this test needs Robolectric.
+ */
 class KeyMapperTest {
 
     private fun seq(

@@ -74,7 +74,7 @@ object KeyMapper {
     fun imeCommit(text: String): String = text.replace('\n', '\r')
 
     /** Control-code for Ctrl+[c], or -1 when Ctrl has no meaning for it. */
-    fun ctrlCode(c: Char): Int = when (c) {
+    internal fun ctrlCode(c: Char): Int = when (c) {
         in 'a'..'z' -> c - 'a' + 1
         in 'A'..'Z' -> c - 'A' + 1
         '@', ' ' -> 0

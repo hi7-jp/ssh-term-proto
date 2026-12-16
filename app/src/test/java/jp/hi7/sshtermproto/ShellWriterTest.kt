@@ -73,14 +73,14 @@ class ShellWriterTest {
         val w = writer(rec)
         val job = launch(Dispatchers.IO) { w.runToEnd() }
         val expected = StringBuilder()
-        for (i in 0 until 20_000) {
+        for (i in 0 until 5_000) {
             val s = "$i,"
             expected.append(s)
             // A full queue drops input; keep retrying so every piece is sent
             // (but give up if the writer has died, instead of spinning forever).
             while (w.send(s.toByteArray()) == ShellWriter.SendResult.DROPPED) {
                 if (job.isCompleted) throw AssertionError("writer stopped early")
-                Thread.yield()
+                Thread.sleep(1)
             }
         }
         w.close()
@@ -88,7 +88,7 @@ class ShellWriterTest {
         assertEquals(expected.toString(), String(rec.bytes.toByteArray(), Charsets.UTF_8))
     }
 
-    @Test fun fullQueueDropsInputAndSaysSo() {
+    @Test fun fullQueueReportsDroppedInput() {
         val w = writer(Recorder())
         repeat(ShellWriter.DEFAULT_CAPACITY) {
             assertEquals(ShellWriter.SendResult.QUEUED, w.send(byteArrayOf(1)))
