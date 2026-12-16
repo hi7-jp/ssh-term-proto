@@ -84,6 +84,21 @@ class CryptoProvidersDeviceTest {
         }
     }
 
+    /**
+     * Finite-field DH the way sshj's DH key exchanges get it (through
+     * SecurityUtils, no provider named): two parties must agree. On Android
+     * only BouncyCastle provides "DH", so this breaks if BC goes missing.
+     */
+    @Test fun dhKeyAgreementOnDevice() {
+        val a = SecurityUtils.getKeyPairGenerator("DH").apply { initialize(2048) }.generateKeyPair()
+        val params = (a.public as javax.crypto.interfaces.DHPublicKey).params
+        val b = SecurityUtils.getKeyPairGenerator("DH").apply { initialize(params) }.generateKeyPair()
+        val ka = SecurityUtils.getKeyAgreement("DH").apply { init(a.private); doPhase(b.public, true) }
+        val kb = SecurityUtils.getKeyAgreement("DH").apply { init(b.private); doPhase(a.public, true) }
+        Log.i(TAG, "DH provider=${ka.provider.name}")
+        assertTrue(ka.generateSecret().contentEquals(kb.generateSecret()))
+    }
+
     private fun host(): String {
         val h = args.getString("host")
         assumeTrue("no -e host given: OpenSSH test skipped", !h.isNullOrEmpty())
@@ -121,6 +136,7 @@ class CryptoProvidersDeviceTest {
                 c.connect(host(), port())
                 assertTrue("refused host key was accepted ($kex / $hostKeyAlg)", expectAccepted)
                 assertTrue(c.isConnected)
+                assertNull(v.rejection)
             } catch (e: TransportException) {
                 if (expectAccepted) throw e
                 assertTrue("connection failed for another reason: $e", v.rejection != null)
@@ -169,6 +185,8 @@ class CryptoProvidersDeviceTest {
         "ecdh-sha2-nistp256",
         "ecdh-sha2-nistp384",
         "ecdh-sha2-nistp521",
+        // No finite-field DH here: OpenSSH 10 does not offer it by default.
+        // dhKeyAgreementOnDevice covers it without a server.
     )
 
     @Test fun openSshEd25519() = hostKeyAlgorithm("ssh-ed25519", "ssh-ed25519")

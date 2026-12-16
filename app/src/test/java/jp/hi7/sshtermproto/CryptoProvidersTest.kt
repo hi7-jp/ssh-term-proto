@@ -8,6 +8,7 @@ import net.schmizz.sshj.common.SecurityUtils
 import net.schmizz.sshj.transport.TransportException
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -54,6 +55,19 @@ class CryptoProvidersTest {
         assertNull(SecurityUtils.getSecurityProvider())
     }
 
+    /** Even if sshj registered and named BC first, install() undoes it. */
+    @Test fun installRecoversAfterSshjNamedBc() {
+        try {
+            SecurityUtils.setRegisterBouncyCastle(true)
+            SecurityUtils.setSecurityProvider(null)
+            assertEquals(BouncyCastleProvider.PROVIDER_NAME, SecurityUtils.getSecurityProvider())
+        } finally {
+            CryptoProviders.install()
+        }
+        assertNull(SecurityUtils.getSecurityProvider())
+        assertEquals(BouncyCastleProvider.PROVIDER_NAME, Security.getProviders().last().name)
+    }
+
     private fun ecdsa(): KeyPair = TestSshServer.generateHostKey()
 
     private fun rsa(): KeyPair = KeyPairGenerator.getInstance("RSA").run {
@@ -90,7 +104,8 @@ class CryptoProvidersTest {
             try {
                 c.connect(server.host, server.port)
                 throw AssertionError("unknown host key must be refused ($kex, $expectedType)")
-            } catch (_: TransportException) {
+            } catch (e: TransportException) {
+                assertNotNull("connection failed for another reason: $e", first.rejection)
             }
         }
         val unknown = first.rejection as TofuHostKeyVerifier.Rejection.Unknown
@@ -111,7 +126,8 @@ class CryptoProvidersTest {
             try {
                 c.connect(server.host, server.port)
                 throw AssertionError("changed host key must be refused ($kex, $expectedType)")
-            } catch (_: TransportException) {
+            } catch (e: TransportException) {
+                assertNotNull("connection failed for another reason: $e", third.rejection)
             }
         }
         assertTrue(third.rejection is TofuHostKeyVerifier.Rejection.Changed)
@@ -124,6 +140,9 @@ class CryptoProvidersTest {
         "ecdh-sha2-nistp256",
         "ecdh-sha2-nistp384",
         "ecdh-sha2-nistp521",
+        // Finite-field DH: on Android only BouncyCastle provides "DH".
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group-exchange-sha256",
     )
 
     private fun allKexes(hostKey: KeyPair, expectedType: String) {
