@@ -47,6 +47,10 @@ android {
     buildFeatures {
         viewBinding = true
     }
+    testOptions {
+        // Robolectric needs the merged resources and manifest.
+        unitTests.isIncludeAndroidResources = true
+    }
     packaging {
         resources.excludes += "META-INF/INDEX.LIST"
         resources.excludes += "META-INF/DEPENDENCIES"
@@ -67,4 +71,8 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+    // In-test SSH server for connection tests (test classpath only).
+    testImplementation("org.apache.sshd:sshd-core:2.14.0")
 }
