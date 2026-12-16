@@ -2,7 +2,7 @@
 
 - 実施日: 2026-12-16
 - 計画: `docs/overhaul-plan.md` §6「PR0: 技術検証（Keystore と sshj）」、§4.2、D1
-- 検証用のコード: 捨て枝 `claude/spike-keystore-sshj-521d3c` の `app/src/androidTest/java/jp/hi7/sshtermproto/spike/KeystoreSpikeTest.kt`（計装テスト）と `app/src/test/java/jp/hi7/sshtermproto/spike/SpikeMinaServer.kt`（検証用の SSH サーバー）。master には入れない。
+- 検証用のコード: 残していない（計画書のとおり、検証が終わったら捨てる）。使ったのは計装テスト `KeystoreSpikeTest` と、PC 上で動かした検証用の SSH サーバー `SpikeMinaServer`（Apache MINA SSHD）の 2 つ。作り直すときの要点は §7 に書く。
 - 使ったライブラリ: sshj 0.38.0、BouncyCastle（bcprov-jdk18on）1.78.1。アプリの今の依存と同じ。
 
 ## 結論（先に）
@@ -164,6 +164,8 @@ SecurityUtils.setSecurityProvider(null)       // sshj にプロバイダを名�
 9. アプリの TOFU（`KnownHosts`）を通したホスト鍵の検証（検証用のコードは常に受け入れた）。
 
 ## 7. 検証のやり方（再現する場合）
+
+検証用のコードは残していないので、下は当時の動かし方の記録。再現するときは、同じ形の計装テストと検証用サーバーを作り直す。
 
 - 計装テスト: `./gradlew assembleDebug assembleDebugAndroidTest` の後、`adb shell am instrument -w -e class jp.hi7.sshtermproto.spike.KeystoreSpikeTest[#メソッド] [-e host H -e port P -e user U] [-e authSecs N] jp.hi7.sshtermproto.test/androidx.test.runner.AndroidJUnitRunner`。結果は `adb logcat -s SPIKE:I`。
 - 検証用サーバー: 環境変数 `SPIKE_MINA_KEYS`（OpenSSH 形式の公開鍵の一覧）を付けて `./gradlew testDebugUnitTest --tests jp.hi7.sshtermproto.spike.SpikeMinaServer --rerun`。`127.0.0.1:2222` で待ち、エミュレータからは `10.0.2.2:2222`。環境変数がなければ skip されるので、普段の単体テストには影響しない。
