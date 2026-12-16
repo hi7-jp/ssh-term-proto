@@ -13,6 +13,7 @@ android {
         targetSdk = 34
         versionCode = 5
         versionName = "2.1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     // Release signing comes from env vars so no secret ever lands in the
@@ -75,4 +76,8 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
     // In-test SSH server for connection tests (test classpath only).
     testImplementation("org.apache.sshd:sshd-core:2.20.1")
+
+    // Instrumented tests (emulator / device): Android-only crypto (#1).
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
