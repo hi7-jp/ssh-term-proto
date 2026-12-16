@@ -20,7 +20,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -32,10 +31,7 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.userauth.UserAuthException
-import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.io.InputStreamReader
-import java.io.OutputStream
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -55,7 +51,6 @@ class MainActivity : AppCompatActivity() {
         const val KEEPALIVE_INTERVAL_S = 30
         // Unanswered keepalives before the connection is dropped: about 2 min.
         const val KEEPALIVE_MAX_MISSED = 4
-        const val WRITE_QUEUE_CAPACITY = 1024
         const val PASTE_PREVIEW_LINES = 5
         const val PASTE_PREVIEW_CHARS = 80
     }
@@ -392,10 +387,9 @@ class MainActivity : AppCompatActivity() {
     /** Queues a write to the SSH channel; ordering is preserved. */
     private fun sendToShell(bytes: ByteArray) {
         val c = conn ?: return
-        val result = c.writes.trySend(IoOp.Write(bytes))
         // Bounded queue (#15): a stalled connection must not swallow input
         // into unbounded memory. Drop it and say so instead.
-        if (result.isFailure && !result.isClosed) {
+        if (c.writer.send(bytes) == ShellWriter.SendResult.DROPPED) {
             appendLog("\n[send queue full: input dropped]\n")
         }
     }
@@ -412,50 +406,20 @@ class MainActivity : AppCompatActivity() {
         resizeJob = scope.launch {
             delay(WINDOW_SIZE_DEBOUNCE_MS)
             val c = conn ?: return@launch
-            c.writes.trySend(
-                IoOp.Resize(terminalView.cols, terminalView.rows, terminalView.width, terminalView.height)
-            )
+            c.writer.resize(terminalView.cols, terminalView.rows, terminalView.width, terminalView.height)
         }
     }
 
     /**
-     * Single writer per connection. Writes queued back to back are merged
-     * into one write + flush (#15), and any write error ends the connection
-     * instead of leaving a session that silently stopped sending.
+     * Single writer per connection (see [ShellWriter]). Any write error ends
+     * the connection instead of leaving a session that silently stopped
+     * sending.
      */
     private fun startIoWriter(c: Conn) {
         c.writerJob = scope.launch(Dispatchers.IO) {
-            val pending = ByteArrayOutputStream()
-            fun flushPending() {
-                if (pending.size() == 0) return
-                c.out.write(pending.toByteArray())
-                c.out.flush()
-                pending.reset()
-            }
-            try {
-                for (first in c.writes) {
-                    var op: IoOp? = first
-                    while (op != null) {
-                        when (op) {
-                            is IoOp.Write -> pending.write(op.bytes, 0, op.bytes.size)
-                            is IoOp.Resize -> {
-                                flushPending()
-                                c.shell.changeWindowDimensions(op.cols, op.rows, op.widthPx, op.heightPx)
-                            }
-                        }
-                        op = c.writes.tryReceive().getOrNull()
-                    }
-                    flushPending()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    if (conn === c) {
-                        appendLog("\n[send error: ${describeError(e)}]\n")
-                        closeConnection()
-                    }
-                }
+            c.writer.run(Dispatchers.Main, isCurrent = { conn === c }) { e ->
+                appendLog("\n[send error: ${describeError(e)}]\n")
+                closeConnection()
             }
         }
     }
@@ -517,7 +481,7 @@ class MainActivity : AppCompatActivity() {
         // remote app starts with the real dimensions. (The connect form is still
         // visible at this point, so it is corrected right after via
         // notifyWindowSize() once the form is hidden and the view re-laid out.)
-        val pty = IoOp.Resize(terminalView.cols, terminalView.rows, terminalView.width, terminalView.height)
+        val pty = PtySize(terminalView.cols, terminalView.rows, terminalView.width, terminalView.height)
 
         a.job = scope.launch {
             try {
@@ -578,7 +542,7 @@ class MainActivity : AppCompatActivity() {
         port: Int,
         user: String,
         pass: String,
-        pty: IoOp.Resize,
+        pty: PtySize,
     ): Opened? {
         for (round in 0..1) {
             val verifier = TofuHostKeyVerifier(applicationContext)
@@ -618,7 +582,7 @@ class MainActivity : AppCompatActivity() {
         port: Int,
         user: String,
         pass: String,
-        pty: IoOp.Resize,
+        pty: PtySize,
     ): Opened {
         val config = DefaultConfig()
         // keepalive@openssh.com requests; the connection is dropped after a few
@@ -710,35 +674,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun startReadingOutput(c: Conn) {
         c.readJob = scope.launch(Dispatchers.IO) {
-            var error: Exception? = null
-            try {
-                // InputStreamReader keeps partial UTF-8 sequences across reads.
-                val reader = InputStreamReader(c.shell.inputStream, Charsets.UTF_8)
-                val buf = CharArray(4096)
-                while (true) {
-                    val n = reader.read(buf)
-                    if (n < 0) break
-                    val chunk = String(buf, 0, n)
-                    // Raw remote output goes straight into the emulator (no
-                    // CRLF conversion: the PTY already sends \r\n).
-                    withContext(Dispatchers.Main) { if (conn === c) terminalView.feed(chunk) }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                error = e
-            }
-            val err = error
-            withContext(Dispatchers.Main) {
-                // Only the connection that is still current may touch the UI
-                // (#12): after a reconnect, the old reader returning late must
-                // not close the new session.
-                if (conn === c) {
+            // Only the connection that is still current may touch the UI
+            // (#12): after a reconnect, the old reader returning late must
+            // not close the new session.
+            ShellReader.run(
+                c.shell.inputStream,
+                Dispatchers.Main,
+                isCurrent = { conn === c },
+                // Raw remote output goes straight into the emulator (no
+                // CRLF conversion: the PTY already sends \r\n).
+                onText = { chunk -> terminalView.feed(chunk) },
+                onClosed = { err ->
                     if (err != null) appendLog("\n[read error: ${describeError(err)}]\n")
                     appendLog("\n[connection closed]\n")
                     closeConnection()
-                }
-            }
+                },
+            )
         }
     }
 
@@ -753,7 +704,7 @@ class MainActivity : AppCompatActivity() {
         conn = null
         if (c != null) {
             c.readJob?.cancel()
-            c.writes.close()
+            c.writer.close()
             c.writerJob?.cancel()
             closeQuietly(c.client, c.session, c.shell)
         }
@@ -813,11 +764,8 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    /** Something to do on a connection's single writer (#15). */
-    private sealed class IoOp {
-        class Write(val bytes: ByteArray) : IoOp()
-        class Resize(val cols: Int, val rows: Int, val widthPx: Int, val heightPx: Int) : IoOp()
-    }
+    /** PTY size requested when the shell is opened. */
+    private class PtySize(val cols: Int, val rows: Int, val widthPx: Int, val heightPx: Int)
 
     /** Result of a successful connect + auth + shell. */
     private class Opened(val client: SSHClient, val session: Session, val shell: Session.Shell)
@@ -839,8 +787,7 @@ class MainActivity : AppCompatActivity() {
      * UI, so a late callback from an old connection can't affect a new one.
      */
     private class Conn(val client: SSHClient, val session: Session, val shell: Session.Shell) {
-        val out: OutputStream = shell.outputStream
-        val writes = Channel<IoOp>(WRITE_QUEUE_CAPACITY)
+        val writer = ShellWriter(shell.outputStream, shell::changeWindowDimensions)
         var writerJob: Job? = null
         var readJob: Job? = null
     }

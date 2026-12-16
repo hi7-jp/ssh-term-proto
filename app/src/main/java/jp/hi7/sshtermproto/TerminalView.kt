@@ -17,6 +17,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import jp.hi7.sshtermproto.terminal.CharWidth
+import jp.hi7.sshtermproto.terminal.KeyMapper
 import jp.hi7.sshtermproto.terminal.PasteText
 import jp.hi7.sshtermproto.terminal.TerminalAttr
 import jp.hi7.sshtermproto.terminal.TerminalColors
@@ -190,17 +191,14 @@ class TerminalView @JvmOverloads constructor(
         var t = text
         if (ctrlArmed) {
             ctrlArmed = false
-            val code = ctrlCode(t[0])
-            if (code >= 0) {
-                t = code.toChar().toString() + t.substring(1)
-            }
+            t = KeyMapper.applyOneShotCtrl(t)
         }
         emit(t.toByteArray(Charsets.UTF_8))
     }
 
     /** Sends the escape sequence for a non-printing key (arrows, Home, F-keys ...). */
     fun sendKey(keyCode: Int) {
-        val seq = keySequence(keyCode, shift = false, alt = false, ctrl = false)
+        val seq = KeyMapper.keySequence(keyCode, shift = false, alt = false, ctrl = false, emulator.appCursorKeys)
         if (seq != null) sendText(seq)
     }
 
@@ -445,7 +443,7 @@ class TerminalView @JvmOverloads constructor(
         val alt = event.isAltPressed
         val ctrl = event.isCtrlPressed
 
-        val special = keySequence(keyCode, shift, alt, ctrl)
+        val special = KeyMapper.keySequence(keyCode, shift, alt, ctrl, emulator.appCursorKeys)
         if (special != null) {
             sendText(special)
             return true
@@ -457,76 +455,8 @@ class TerminalView @JvmOverloads constructor(
         val uc = event.getUnicodeChar(meta)
         if (uc <= 0) return false // modifier keys, Back, volume, dead keys ...
 
-        var s = String(Character.toChars(uc))
-        if (ctrl && uc < 0x10000) {
-            val code = ctrlCode(uc.toChar())
-            if (code >= 0) s = code.toChar().toString()
-        }
-        if (alt) s = "\u001b$s" // Alt = Meta = ESC prefix
-        sendText(s)
+        sendText(KeyMapper.printable(uc, ctrl, alt))
         return true
-    }
-
-    /** xterm-style sequences for non-printing keys, or null if not one of them. */
-    private fun keySequence(keyCode: Int, shift: Boolean, alt: Boolean, ctrl: Boolean): String? {
-        val mods = 1 + (if (shift) 1 else 0) + (if (alt) 2 else 0) + (if (ctrl) 4 else 0)
-        val app = emulator.appCursorKeys
-        return when (keyCode) {
-            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER ->
-                if (alt) "\u001b\r" else "\r" // Alt+Enter = ESC CR (newline in many TUIs)
-            KeyEvent.KEYCODE_DEL -> if (alt) "\u001b\u007f" else "\u007f"
-            KeyEvent.KEYCODE_FORWARD_DEL -> tildeSeq(3, mods)
-            KeyEvent.KEYCODE_TAB -> if (shift) "\u001b[Z" else "\t"
-            KeyEvent.KEYCODE_ESCAPE -> "\u001b"
-            KeyEvent.KEYCODE_DPAD_UP -> cursorSeq('A', mods, app)
-            KeyEvent.KEYCODE_DPAD_DOWN -> cursorSeq('B', mods, app)
-            KeyEvent.KEYCODE_DPAD_RIGHT -> cursorSeq('C', mods, app)
-            KeyEvent.KEYCODE_DPAD_LEFT -> cursorSeq('D', mods, app)
-            KeyEvent.KEYCODE_MOVE_HOME -> cursorSeq('H', mods, app)
-            KeyEvent.KEYCODE_MOVE_END -> cursorSeq('F', mods, app)
-            KeyEvent.KEYCODE_PAGE_UP -> tildeSeq(5, mods)
-            KeyEvent.KEYCODE_PAGE_DOWN -> tildeSeq(6, mods)
-            KeyEvent.KEYCODE_INSERT -> tildeSeq(2, mods)
-            KeyEvent.KEYCODE_F1 -> ss3Seq('P', mods)
-            KeyEvent.KEYCODE_F2 -> ss3Seq('Q', mods)
-            KeyEvent.KEYCODE_F3 -> ss3Seq('R', mods)
-            KeyEvent.KEYCODE_F4 -> ss3Seq('S', mods)
-            KeyEvent.KEYCODE_F5 -> tildeSeq(15, mods)
-            KeyEvent.KEYCODE_F6 -> tildeSeq(17, mods)
-            KeyEvent.KEYCODE_F7 -> tildeSeq(18, mods)
-            KeyEvent.KEYCODE_F8 -> tildeSeq(19, mods)
-            KeyEvent.KEYCODE_F9 -> tildeSeq(20, mods)
-            KeyEvent.KEYCODE_F10 -> tildeSeq(21, mods)
-            KeyEvent.KEYCODE_F11 -> tildeSeq(23, mods)
-            KeyEvent.KEYCODE_F12 -> tildeSeq(24, mods)
-            else -> null
-        }
-    }
-
-    private fun cursorSeq(ch: Char, mods: Int, app: Boolean): String = when {
-        mods > 1 -> "\u001b[1;$mods$ch"
-        app -> "\u001bO$ch"
-        else -> "\u001b[$ch"
-    }
-
-    private fun tildeSeq(n: Int, mods: Int): String =
-        if (mods > 1) "\u001b[$n;$mods~" else "\u001b[$n~"
-
-    private fun ss3Seq(ch: Char, mods: Int): String =
-        if (mods > 1) "\u001b[1;$mods$ch" else "\u001bO$ch"
-
-    /** Control-code for Ctrl+[c], or -1 when Ctrl has no meaning for it. */
-    private fun ctrlCode(c: Char): Int = when (c) {
-        in 'a'..'z' -> c - 'a' + 1
-        in 'A'..'Z' -> c - 'A' + 1
-        '@', ' ' -> 0
-        '[' -> 27
-        '\\' -> 28
-        ']' -> 29
-        '^' -> 30
-        '_', '/' -> 31
-        '?' -> 127
-        else -> -1
     }
 
     private fun emit(bytes: ByteArray) {
@@ -548,7 +478,7 @@ class TerminalView @JvmOverloads constructor(
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
             composing = ""
             if (!text.isNullOrEmpty()) {
-                sendText(text.toString().replace('\n', '\r'))
+                sendText(KeyMapper.imeCommit(text.toString()))
             }
             invalidate()
             return true
